@@ -552,6 +552,85 @@ codeunit 137266 "SCM Package Tracking Transfer"
 
     [Test]
     [Scope('OnPrem')]
+    procedure TransferOfLotInManyPackagesLooksUpLotExpirationOncePerLine()
+    var
+        LocationFrom: Record Location;
+        LocationTo: Record Location;
+        LocationTransit: Record Location;
+        Item: Record Item;
+        ItemJnlLine: Record "Item Journal Line";
+        ItemLedgerEntry: Record "Item Ledger Entry";
+        TransferHeader: Record "Transfer Header";
+        TransferLine: Record "Transfer Line";
+        ItemTrackingCode: Record "Item Tracking Code";
+        ReservationEntry: Record "Reservation Entry";
+        PackageNoInfo: Record "Package No. Information";
+        SCMReservationSubscriber: Codeunit "SCM Reservation Subscriber";
+        PackageNo: array[10] of Code[50];
+        LotNo: Code[50];
+        ExpirationDate: Date;
+        i: Integer;
+    begin
+        // [FEATURE] [Package Tracking] [Lot] [Expiration Date] [Transfer] [Performance]
+        // [SCENARIO 11029] The lot expiration date is looked up once per lot and journal line, not once per package.
+        Initialize();
+
+        // [GIVEN] Item tracked by lot and package, with expiration dates.
+        LibraryWarehouse.CreateTransferLocations(LocationFrom, LocationTo, LocationTransit);
+        LibraryItemTracking.CreateItemTrackingCode(ItemTrackingCode, false, true, true);
+        ItemTrackingCode.Validate("Use Expiration Dates", true);
+        ItemTrackingCode.Modify(true);
+        LibraryItemTracking.CreateItemWithItemTrackingCode(Item, ItemTrackingCode);
+
+        // [GIVEN] One lot "L" with expiration date "D" posted to inventory in 10 packages of 1 unit each.
+        LotNo := LibraryUtility.GenerateGUID();
+        ExpirationDate := CalcDate('<1Y>', WorkDate());
+        LibraryInventory.CreateItemJnlLine(
+            ItemJnlLine, "Item Ledger Entry Type"::"Positive Adjmt.", WorkDate(), Item."No.", ArrayLen(PackageNo), LocationFrom.Code);
+        for i := 1 to ArrayLen(PackageNo) do begin
+            PackageNo[i] := LibraryUtility.GenerateGUID();
+            LibraryItemTracking.CreatePackageNoInformation(PackageNoInfo, Item."No.", PackageNo[i]);
+            LibraryItemTracking.CreateItemJournalLineItemTracking(ReservationEntry, ItemJnlLine, '', LotNo, PackageNo[i], 1);
+            ReservationEntry.Validate("Expiration Date", ExpirationDate);
+            ReservationEntry.Modify(true);
+        end;
+        LibraryInventory.PostItemJnlLineWithCheck(ItemJnlLine);
+
+        // [GIVEN] Transfer order with one line for all 10 packages of lot "L".
+        LibraryInventory.CreateTransferHeader(TransferHeader, LocationFrom.Code, LocationTo.Code, LocationTransit.Code);
+        LibraryInventory.CreateTransferLine(TransferHeader, TransferLine, Item."No.", ArrayLen(PackageNo));
+        for i := 1 to ArrayLen(PackageNo) do
+            LibraryItemTracking.CreateTransferOrderItemTracking(ReservationEntry, TransferLine, '', LotNo, PackageNo[i], 1);
+
+        // [WHEN] Ship the transfer order.
+        BindSubscription(SCMReservationSubscriber);
+        SCMReservationSubscriber.ResetExpirationDateAndQtyLookupCount();
+        LibraryInventory.PostTransferHeader(TransferHeader, true, false);
+
+        // [THEN] The expiration date and remaining quantity of lot "L" are looked up once for the shipped line.
+        Assert.AreEqual(1, SCMReservationSubscriber.GetExpirationDateAndQtyLookupCount(), 'Lot expiration must be looked up once per lot on the shipped line.');
+
+        // [WHEN] Receive the transfer order.
+        SCMReservationSubscriber.ResetExpirationDateAndQtyLookupCount();
+        LibraryInventory.PostTransferHeader(TransferHeader, false, true);
+
+        // [THEN] The expiration date and remaining quantity of lot "L" are looked up once for the received line.
+        Assert.AreEqual(1, SCMReservationSubscriber.GetExpirationDateAndQtyLookupCount(), 'Lot expiration must be looked up once per lot on the received line.');
+        UnbindSubscription(SCMReservationSubscriber);
+
+        // [THEN] Every package of lot "L" arrives with the expiration date "D".
+        for i := 1 to ArrayLen(PackageNo) do begin
+            LibraryItemTracking.CheckLastItemLedgerEntry(ItemLedgerEntry, Item."No.", LocationTo.Code, '', LotNo, PackageNo[i], 1);
+            ItemLedgerEntry.TestField("Expiration Date", ExpirationDate);
+        end;
+        CheckQuantityLocation(Item, LocationTransit.Code, 0);
+        CheckQuantityLocation(Item, LocationTo.Code, ArrayLen(PackageNo));
+
+        TearDown();
+    end;
+
+    [Test]
+    [Scope('OnPrem')]
     procedure CheckTOwithBin()
     var
         LocationFrom: Record Location;
