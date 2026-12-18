@@ -128,6 +128,10 @@ codeunit 22 "Item Jnl.-Post Line"
         CalledFromApplicationWorksheet: Boolean;
         SkipSerialNoQtyValidation: Boolean;
         PreviewMode: Boolean;
+        CachedExistingExpirationDates: Dictionary of [Text, Date];
+        CachedExpirationEntriesExist: Dictionary of [Text, Boolean];
+        CachedExpirationDatesWithQty: Dictionary of [Text, Date];
+        CachedExpirationSumsOfEntries: Dictionary of [Text, Decimal];
 
 #pragma warning disable AA0074
 #pragma warning disable AA0470
@@ -4034,6 +4038,7 @@ codeunit 22 "Item Jnl.-Post Line"
 
                 OnSetupSplitJnlLineOnBeforeSplitTempLines(TempSplitItemJnlLine, TempTrackingSpecification);
 
+                ClearExpirationDateLookupCache();
                 TempTrackingSpecification.FindSet();
                 repeat
                     if GlobalItemTrackingCode."Man. Warranty Date Entry Reqd." then
@@ -4349,8 +4354,7 @@ codeunit 22 "Item Jnl.-Post Line"
         if IsHandled then
             exit;
 
-        ExistingExpirationDate :=
-          ItemTrackingMgt.ExistingExpirationDate(TempTrackingSpecification, true, EntriesExist);
+        ExistingExpirationDate := GetExistingExpirationDate(EntriesExist);
 
         if not (EntriesExist or ExpirationDateChecked) then begin
             ItemTrackingMgt.TestExpDateOnTrackingSpec(TempTrackingSpecification);
@@ -7808,22 +7812,77 @@ codeunit 22 "Item Jnl.-Post Line"
     local procedure GetExistingExpirationDateFromILE(var ItemTrackingSetup: Record "Item Tracking Setup"; var ExistingExpirationDate: Date; var SumOfEntries: Decimal)
     begin
         ItemTrackingSetup.CopyTrackingFromNewTrackingSpec(TempTrackingSpecification);
-        ExistingExpirationDate :=
-          ItemTrackingMgt.ExistingExpirationDateAndQty(
-            TempTrackingSpecification."Item No.", TempTrackingSpecification."Variant Code",
-            ItemTrackingSetup, SumOfEntries);
+        ExistingExpirationDate := GetExistingExpirationDateAndQty(ItemTrackingSetup, SumOfEntries);
 
         if ((ExistingExpirationDate = 0D) and (SumOfEntries = 0)) and
            ((TempTrackingSpecification."New Lot No." = TempTrackingSpecification."Lot No.") and
             (TempTrackingSpecification."New Package No." <> TempTrackingSpecification."Package No."))
         then begin
             ItemTrackingSetup.CopyTrackingFromTrackingSpec(TempTrackingSpecification);
-            ExistingExpirationDate := ItemTrackingMgt.ExistingExpirationDateAndQty(
-              TempTrackingSpecification."Item No.", TempTrackingSpecification."Variant Code",
-              ItemTrackingSetup, SumOfEntries);
+            ExistingExpirationDate := GetExistingExpirationDateAndQty(ItemTrackingSetup, SumOfEntries);
             if (ExistingExpirationDate = 0D) and (SumOfEntries > 0) then
                 SumOfEntries := 0;
         end;
+    end;
+
+    local procedure GetExistingExpirationDate(var EntriesExist: Boolean) ExistingExpirationDate: Date
+    var
+        ItemTrackingSetup: Record "Item Tracking Setup";
+        LookupKey: Text;
+    begin
+        ItemTrackingSetup.CopyTrackingFromTrackingSpec(TempTrackingSpecification);
+        LookupKey := GetExpirationDateLookupKey(ItemTrackingSetup);
+        if CachedExistingExpirationDates.Get(LookupKey, ExistingExpirationDate) then begin
+            EntriesExist := CachedExpirationEntriesExist.Get(LookupKey);
+            exit;
+        end;
+
+        ExistingExpirationDate := ItemTrackingMgt.ExistingExpirationDate(TempTrackingSpecification, true, EntriesExist);
+        CachedExistingExpirationDates.Add(LookupKey, ExistingExpirationDate);
+        CachedExpirationEntriesExist.Add(LookupKey, EntriesExist);
+    end;
+
+    local procedure GetExistingExpirationDateAndQty(ItemTrackingSetup: Record "Item Tracking Setup"; var SumOfEntries: Decimal) ExistingExpirationDate: Date
+    var
+        LookupKey: Text;
+    begin
+        LookupKey := GetExpirationDateLookupKey(ItemTrackingSetup);
+        if CachedExpirationDatesWithQty.Get(LookupKey, ExistingExpirationDate) then begin
+            SumOfEntries := CachedExpirationSumsOfEntries.Get(LookupKey);
+            exit;
+        end;
+
+        ExistingExpirationDate :=
+          ItemTrackingMgt.ExistingExpirationDateAndQty(
+            TempTrackingSpecification."Item No.", TempTrackingSpecification."Variant Code",
+            ItemTrackingSetup, SumOfEntries);
+        CachedExpirationDatesWithQty.Add(LookupKey, ExistingExpirationDate);
+        CachedExpirationSumsOfEntries.Add(LookupKey, SumOfEntries);
+    end;
+
+    local procedure GetExpirationDateLookupKey(ItemTrackingSetup: Record "Item Tracking Setup"): Text
+    var
+        PackageNo: Code[50];
+    begin
+        // Expiration dates are kept per lot. FindLastItemLedgerEntry in "Item Tracking Management" filters on the package
+        // only when neither a lot nor a serial number is given, so the package is part of the key only in that case.
+        // This lets all packages of one lot on a journal line share a single lookup.
+        if (ItemTrackingSetup."Lot No." = '') and (ItemTrackingSetup."Serial No." = '') then
+            PackageNo := ItemTrackingSetup."Package No.";
+        exit(
+          PadStr(TempTrackingSpecification."Item No.", MaxStrLen(TempTrackingSpecification."Item No.")) +
+          PadStr(TempTrackingSpecification."Variant Code", MaxStrLen(TempTrackingSpecification."Variant Code")) +
+          PadStr(ItemTrackingSetup."Lot No.", MaxStrLen(ItemTrackingSetup."Lot No.")) +
+          PadStr(ItemTrackingSetup."Serial No.", MaxStrLen(ItemTrackingSetup."Serial No.")) +
+          PackageNo);
+    end;
+
+    local procedure ClearExpirationDateLookupCache()
+    begin
+        Clear(CachedExistingExpirationDates);
+        Clear(CachedExpirationEntriesExist);
+        Clear(CachedExpirationDatesWithQty);
+        Clear(CachedExpirationSumsOfEntries);
     end;
 
     local procedure CheckCostPerUnitInValueEntry(ItemJournalLine: Record "Item Journal Line"): Boolean
